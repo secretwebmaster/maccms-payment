@@ -1,291 +1,294 @@
 <?php
 
-/**
- **************************************************
- * 名稱: MACCMS万用支付接口模板
- * 版本: 3.0.0
- * 作者: 文尼先生
- * 站長資源: https://3dayseo.com
- * 文尼模板網: https://wntheme.com
- * 最後更新於: 2025-02-25
- **************************************************
- */
-
 namespace app\common\extend\pay;
 
-use think\Log;
-
+/** MacCMS V10 payment extension starter, example: classic XxPay-style protocol. */
 class Wnpay
 {
-    // config
     public $name = '文尼支付';
-    public $gateway = 'wnpay'; // unique gateway id
-    public $debug = false;
-    public $log = true;
+    public $ver = '4.0.0';
+    public $gateway = 'wnpay';
+    protected $config;
 
-    public $channelIdKey = 'payPassAccountId';
-
-    // value
-    public $endpoint;
-    public $merchantId;
-    public $appId;
-    public $appKey;
-    public $payType;
-    public $productId = '8001';
-    public $signCase; // upper|lower|null
-    public $decimalMultiply = 1; // 金额小数位处理
-    public $isInt = true;
-    public $decimal = 2; // 只有在 $isInt = false 时有效
-
-    /**
-     * 构造函数，用于初始化支付配置。
-     */
     public function __construct()
     {
-        $this->name = $this->config('display_name', $this->name);
-
-        $this->endpoint = $this->config('endpoint');
-        $this->merchantId = $this->config('merchant_id');
-        $this->appId = $this->config('appid');
-        $this->appKey = $this->config('appkey');
-        $this->payType = $this->config('pay_type');
-        $this->signCase = $this->config('sign_case', $this->signCase);
-
-        // $this->debug = $this->config('debug', $this->debug);
-
-        if ($this->debug || $this->log) {
-            Log::init([
-                'type' => 'File',
-                'single' => false,
-                'path' => LOG_PATH . '/',
-                'level' => ['sql', 'error', 'info'],
-            ]);
+        $this->config = $GLOBALS['config']['pay'][$this->gateway] ?? [];
+        $name = trim((string) ($this->config['display_name'] ?? ''));
+        if ($name !== '') {
+            $this->name = $name;
         }
     }
 
-    /**
-     * 发起支付请求
-     * 
-     * @param $user 用户信息
-     * @param $order 订单信息
-     * @param $param 支付参数
-     */
-    public function submit($user, $order, $param)
+    public static function isConfigured(array $config): bool
     {
-        // 调试输出
-        $this->debug($user, '$user of submit()');
-        $this->debug($order, '$order of submit()');
-        $this->debug($param, '$param of submit()');
+        return (string) ($config['enabled'] ?? '') === '1'
+            && trim((string) ($config['appid'] ?? '')) !== ''
+            && trim((string) ($config['appkey'] ?? '')) !== ''
+            && trim((string) ($config['product_id'] ?? '')) !== ''
+            && self::isHttpsUrl(trim((string) ($config['endpoint'] ?? '')))
+            && self::isHttpsUrl(trim((string) ($config['query_endpoint'] ?? '')));
+    }
 
-        // 处理订单ID
-        if ($this->debug) {
-            $order_code = "TEST" . time();
-        } else {
-            $order_code =  $order['order_code'];
-        }
+    private static function isHttpsUrl(string $url): bool
+    {
+        $parts = parse_url($url);
+        return filter_var($url, FILTER_VALIDATE_URL) !== false
+            && is_array($parts) && ($parts['scheme'] ?? '') === 'https'
+            && !empty($parts['host']) && !isset($parts['user']) && !isset($parts['pass']);
+    }
 
-        // 金额处理
-        if ($this->isInt) {
-            // 处理金额 (单位为分 * 100)
-            $amount = (int)($order['order_price'] * $this->decimalMultiply);
-        } else {
-            $amount = number_format($order['order_price'] * $this->decimalMultiply, $this->decimal, '.', '');
-        }
-
-        // 构建订单数据
-        $data = [
-            'mchOrderNo' => $order_code,
-            'amount' => $amount,
-
-            'mchId' => $this->merchantId,
-            'notifyUrl' => $GLOBALS['http_type'] . $_SERVER['HTTP_HOST'] . '/index.php/payment/notify/pay_type/' . $this->gateway,
-            'returnUrl' =>  $GLOBALS['http_type'] . $_SERVER['HTTP_HOST'] . mac_url('user/index'),
-            'productId' => $this->productId,
-            'appId' => $this->appId,
-
-            // 'currency' => 'cny',
-            // 'clientIp' => '127.0.0.1',
-            // 'device' => 'ios10.3.1',
-            // 'subject' => '测试商品1',
-            // 'description' => '测试商品描述',
-            // 'reqTime' => date('YmdHis'),
-            // 'version' => '1.0',
-            // 'param1' => '',
-            // 'param2' => '',
-        ];
-
-        // ASCII 排序
-        ksort($data);
-        $this->debug($data, 'Sorted unsigned data');
-
-        // 生成签名
-        $sign = $this->sign($data);
-
-        $data['sign'] = $sign;
-
-        $this->debug($data, 'POST Form body');
-
-        // 发送POST请求
-        $this->debug($this->endpoint, 'POST endpoint');
-        $res = mac_curl_post($this->endpoint, $data);
-        $res = json_decode($res, true);
-        $this->debug($res, 'Result from endpoint');
-
-        // Debug 模式终止跳转
-        if ($this->debug) {
-            die;
-        }
-
-        //跳转到支付页面
-        if ($res['code'] == 200 && isset($res['data']['payUrl'])) {
-            mac_redirect($res['data']['payUrl']);
-        } 
-
-        // 失敗時處理
-        elseif($res['code'] == 400 && $res['message'] == '商户单号重复'){
-            echo "支付链接爲一次性，如不小心關閉頁面，请重新下单";
-        }
-
-        else {
-            echo "Payment request failed: " . $res['message'];
+    /** Use trusted database order values, never browser-supplied amounts. */
+    public function submit($user, $order, $param, $return_only = false)
+    {
+        try {
+            if (!self::isConfigured($this->config)) {
+                throw new \RuntimeException('channel unavailable');
+            }
+            $orderCode = (string) ($order['order_code'] ?? '');
+            if ($orderCode === '' || strlen($orderCode) > 30) {
+                throw new \RuntimeException('invalid order code');
+            }
+            $site = trim((string) ($GLOBALS['config']['site']['site_url'] ?? ''));
+            $base = 'https://' . rtrim(preg_replace('~^https?://~i', '', $site), '/');
+            if (!self::isHttpsUrl($base)) {
+                throw new \RuntimeException('invalid site URL');
+            }
+            $data = [
+                'mchId' => $this->merchantId(),
+                'productId' => $this->productId(),
+                'mchOrderNo' => $orderCode,
+                'amount' => $this->amountInCents($order['order_price']),
+                'currency' => 'cny',
+                'notifyUrl' => $base . '/index.php/payment/notify/pay_type/' . $this->gateway,
+                'returnUrl' => $base . '/index.php/user/orders',
+                'subject' => $orderCode,
+                'body' => $orderCode,
+                'reqTime' => date('YmdHis'),
+                'version' => '1.0',
+            ];
+            $data = $this->addApplicationId($data);
+            $response = $this->request($this->config['endpoint'], $data);
+            if ((string) ($response['retCode'] ?? '') !== '0') {
+                throw new \RuntimeException('create rejected');
+            }
+            // Some classic gateways document an unsigned create response; transport is HTTPS.
+            // If a signature is present it must verify. Payment confirmation always requires a signature.
+            if (array_key_exists('sign', $response) && !$this->verifySignature($response)) {
+                throw new \RuntimeException('create signature invalid');
+            }
+            $url = $response['payUrl'] ?? '';
+            if (!is_string($url) || !self::isHttpsUrl($url)) {
+                throw new \RuntimeException('invalid checkout URL');
+            }
+            if ($return_only) {
+                return '<script>location.href=' . json_encode($url, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ';</script>';
+            }
+            mac_redirect($url);
+        } catch (\Throwable $e) {
+            $this->audit('create failed');
+            if ($return_only) {
+                return '<p>支付暫時無法開始，請返回訂單頁重試。</p>';
+            }
+            echo '支付暫時無法開始，請返回訂單頁重試。';
         }
     }
 
-    /**
-     * 支付回调通知处理
-     */
+    /** Public callback contains only gateway fields, never cookies or merged request input. */
     public function notify()
     {
-        // 获取 JSON 请求数据
-        // $rawData = file_get_contents('php://input');
-        // $this->debug($rawData, 'Received raw JSON data in notify');
+        $method = $_SERVER['REQUEST_METHOD'] ?? '';
+        $data = $method === 'POST' ? $_POST : ($method === 'GET' ? $_GET : []);
+        if (($data['s'] ?? null) === '/payment/notify/pay_type/' . $this->gateway) {
+            unset($data['s']); // ThinkPHP routing parameter, not part of the gateway signature.
+        }
+        echo $this->processNotification($data) ? 'success' : 'fail';
+    }
 
-        // 解析 JSON 数据
-        // $data = json_decode($rawData, true);
-        // if (!$data) {
-        //     echo 'Fail. Invalid JSON';
-        //     return;
-        // }
+    public function processNotification(array $data): bool
+    {
+        try {
+            if (!self::isCallbackConfigured($this->config) || !$this->verifySignature($data)
+                || (string) ($data['backType'] ?? '') !== '2') {
+                return false;
+            }
+            $orderCode = (string) ($data['mchOrderNo'] ?? '');
+            $order = $this->findOrder($orderCode);
+            if (!$order || !$this->matchesPaidOrder($data, $order)) {
+                return false;
+            }
+            $query = $this->queryOrder($orderCode);
+            if (!$query || !$this->matchesPaidOrder($query, $order, true)
+                || (string) ($query['payOrderId'] ?? '') !== (string) ($data['payOrderId'] ?? '')) {
+                return false;
+            }
+            return $this->creditOrder($orderCode);
+        } catch (\Throwable $e) {
+            $this->audit('notification failed');
+            return false;
+        }
+    }
 
-        // Post body
-        $data = $_POST;
-        $this->debug($data, 'notify() POST data');
+    /** Server-side reconciliation for an existing MacCMS order; never creates a payment. */
+    public function queryOrder(string $orderCode): ?array
+    {
+        $data = [
+            'mchId' => $this->merchantId(),
+            'mchOrderNo' => $orderCode,
+            'executeNotify' => 'false',
+            'reqTime' => date('YmdHis'),
+            'version' => '1.0',
+        ];
+        $result = $this->request($this->config['query_endpoint'], $data);
+        if ((string) ($result['retCode'] ?? '') !== '0' || !$this->verifySignature($result)) {
+            return null;
+        }
+        return $result;
+    }
 
-        // 签名校验
-        $received_sign = $data['sign'] ?? '';
+    public function reconcileOrder(string $orderCode): bool
+    {
+        try {
+            if (!self::isCallbackConfigured($this->config)) {
+                return false;
+            }
+            $order = $this->findOrder($orderCode);
+            $result = $order ? $this->queryOrder($orderCode) : null;
+            return $result && $this->matchesPaidOrder($result, $order, true) && $this->creditOrder($orderCode);
+        } catch (\Throwable $e) {
+            $this->audit('reconciliation failed');
+            return false;
+        }
+    }
+
+    protected function matchesPaidOrder(array $data, array $order, bool $query = false): bool
+    {
+        $amount = (string) ($data['amount'] ?? '');
+        $appId = trim((string) ($this->config['application_id'] ?? ''));
+        return in_array((string) ($data['status'] ?? ''), ['2', '3'], true)
+            && (string) ($data['mchId'] ?? '') === $this->merchantId()
+            && (string) ($data['productId'] ?? '') === $this->productId()
+            && ($appId === '' || (string) ($data['appId'] ?? '') === $appId)
+            && (string) ($data['mchOrderNo'] ?? '') === (string) $order['order_code']
+            && trim((string) ($data['payOrderId'] ?? '')) !== ''
+            && preg_match('/^[0-9]+$/D', $amount)
+            && ltrim($amount, '0') === (string) $this->amountInCents($order['order_price'])
+            && (!$query || strtolower((string) ($data['currency'] ?? '')) === 'cny')
+            && (!isset($data['currency']) || strtolower((string) $data['currency']) === 'cny');
+    }
+
+    /** Case-sensitive ASCII order; raw values, excluding empty strings/null and the signature. */
+    public function sign(array $data): string
+    {
         unset($data['sign']);
-        $sign = $this->sign($data);
-
-        $paidStatus = in_array($data['status'], [2, 3]);
-        $this->debug($paidStatus, 'paidStatus');
-
-        // 校验签名
-        if (!empty($received_sign) && $received_sign === $sign && $paidStatus) {
-            $order_id = $data[$this->orderNoKey];
-            $this->debug($order_id, '$order_id');
-            $res = model('Order')->notify($order_id, $this->gateway);
-            $this->debug($res, '$res');
-
-            if ($res['code'] > 1) {
-                echo 'Fail. No order is updated';
-            } else {
-                echo 'success'; // 必须返回 'success'
+        ksort($data, SORT_STRING);
+        $parts = [];
+        foreach ($data as $key => $value) {
+            if ($value === '' || $value === null) {
+                continue;
             }
-        } else {
-            $this->debug($received_sign, 'received_sign');
-            $this->debug($sign, 'calculated sign');
-            $this->debug($sign, 'Check sign failed');
-
-            if ($received_sign !== $sign) {
-                echo 'Fail. Wrong sign';
-            } elseif (!$paidStatus) {
-                echo 'Fail. Status not paid';
-            } else {
-                echo "Other other. Please check.";
+            if (!is_scalar($value)) {
+                throw new \InvalidArgumentException('invalid signature value');
             }
+            if (is_bool($value)) {
+                $value = $value ? 'true' : 'false';
+            }
+            $parts[] = $key . '=' . $value;
         }
+        $parts[] = 'key=' . trim((string) ($this->config['appkey'] ?? ''));
+        return strtoupper(md5(implode('&', $parts)));
     }
 
-    /**
-     * 生成簽名
-     * 
-     * @param array $data 订单数据
-     * @return string 生成的签名
-     */
-    public function sign($data)
+    protected function verifySignature(array $data): bool
     {
-        // 删除 sign 參數，確保它不參與簽名計算
-        unset($data['sign']);
-
-        // 過濾掉 `null` 值，但保留 `0`（數字零）
-        $data = array_filter($data, function ($value) {
-            return $value !== null && $value !== '';
-        });
-
-        // 按照鍵名 ASCII 升序排序
-        ksort($data);
-        $unsiged_query_string = http_build_query($data);
-
-        // 拼接 key
-        $this->debug($this->appKey, 'key');
-        $data['key'] = $this->appKey;
-        $unsiged_query_string .= "&key={$this->appKey}";
-        $this->debug($unsiged_query_string, '待签名值');
-
-        // MD5 簽名
-        $sign = md5($unsiged_query_string);
-        if($this->signCase == 'upper'){
-            $sign = strtoupper($sign);
-        }elseif($this->signCase == 'lower'){
-            $sign = strtolower($sign);
-        }
-        $this->debug($sign, '签名结果');
-        
-        return $sign;
+        $received = $data['sign'] ?? '';
+        return is_string($received) && preg_match('/^[A-F0-9]{32}$/D', $received)
+            && hash_equals($this->sign($data), $received);
     }
 
-    /**
-     * 获取配置
-     * 
-     * @param $key 配置键
-     * @param $fallback 默认值
-     * @return mixed 配置值
-     */
-    public function config($key, $fallback = null)
+    public function amountInCents($price): int
     {
-        return trim($GLOBALS['config']['pay'][$this->gateway][$key]) ?: $fallback;
+        $price = (string) $price;
+        if (!preg_match('/^([0-9]{1,8})(?:\.([0-9]{1,2}))?$/D', $price, $matches)) {
+            throw new \InvalidArgumentException('invalid price');
+        }
+        $cents = (int) $matches[1] * 100 + (int) str_pad($matches[2] ?? '', 2, '0');
+        if ($cents < 1 || $cents > 2147483647) {
+            throw new \InvalidArgumentException('price out of range');
+        }
+        return $cents;
     }
 
-    /**
-     * 调试信息输出
-     * 
-     * @param $data 调试数据
-     * @param string $title 调试标题
-     * @param string $print_mode 打印模式
-     */
-    public function debug($data, $title = '', $print_mode = 'print_r')
+    protected function request(string $endpoint, array $data): array
     {
-        // 记录日志
-        if ($this->log || $this->debug) {
-            Log::info($title);
-            Log::info($data);
+        if (!self::isHttpsUrl($endpoint)) {
+            throw new \RuntimeException('invalid endpoint');
         }
+        $data['sign'] = $this->sign($data);
+        $curl = curl_init($endpoint);
+        curl_setopt_array($curl, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => http_build_query($data, '', '&', PHP_QUERY_RFC3986),
+            CURLOPT_HTTPHEADER => ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => 15,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_FOLLOWLOCATION => false,
+        ]);
+        $body = curl_exec($curl);
+        $status = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+        curl_close($curl);
+        $result = is_string($body) && $status === 200 ? json_decode($body, true) : null;
+        if (!is_array($result)) {
+            throw new \RuntimeException('invalid gateway response');
+        }
+        return $result;
+    }
 
-        // 调试模式下输出调试信息
-        if ($this->debug) {
-            echo "<pre>";
-            echo "{$title}:<br>";
-            if (class_exists('VarDumper')) {
-                VarDumper::dump($data);
-            } else {
-                if ($print_mode == 'print_r') {
-                    print_r($data);
-                } else {
-                    var_dump($data);
-                }
-            }
-            echo "<br><br>";
-            echo "</pre>";
+    protected function findOrder(string $orderCode): ?array
+    {
+        if ($orderCode === '' || strlen($orderCode) > 30) {
+            return null;
         }
+        $result = model('Order')->infoData(['order_code' => $orderCode]);
+        return (int) ($result['code'] ?? 0) === 1 ? $result['info'] : null;
+    }
+
+    protected function creditOrder(string $orderCode): bool
+    {
+        $result = model('Order')->notify($orderCode, $this->gateway);
+        return (int) ($result['code'] ?? 0) === 1;
+    }
+
+    protected function audit(string $event): void
+    {
+        \think\Log::error($this->gateway . ': ' . $event);
+    }
+
+    private function merchantId(): string
+    {
+        return trim((string) ($this->config['appid'] ?? ''));
+    }
+
+    private function productId(): string
+    {
+        return trim((string) ($this->config['product_id'] ?? ''));
+    }
+
+    private function addApplicationId(array $data): array
+    {
+        $applicationId = trim((string) ($this->config['application_id'] ?? ''));
+        if ($applicationId !== '') {
+            $data['appId'] = $applicationId;
+        }
+        return $data;
+    }
+
+    public static function isCallbackConfigured(array $config): bool
+    {
+        // Disabled checkout still accepts valid callbacks for already-created orders.
+        $config['enabled'] = '1';
+        return self::isConfigured($config);
     }
 }
