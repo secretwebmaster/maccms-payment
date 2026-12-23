@@ -1,4 +1,4 @@
-# MacCMS V10 支付扩充 Starter v4
+# MacCMS V10 支付扩充 Starter v4.1
 
 用于新版 MacCMS V10 的独立支付扩充。示例实现旧版 XxPay 风格协议（统一下单、支付通知、订单查询），新增网关时按供应商规格调整请求、验签和状态判断。
 
@@ -11,6 +11,7 @@
 ```
 
 - `Mypay.php` → `application/common/extend/pay/Mypay.php`
+- `install.sql` → 在安装或升级扩充前导入 MacCMS 使用的数据库，将 `mac_` 替换为实际表前缀。它只创建扩充自己的订单通道记录表。
 - `mypay.html` → 新版 `application/admin/view_new/extend/pay/mypay.html`（旧版为 `application/admin/view/extend/pay/`）。
 - 网关 ID 使用 2–10 位小写字母及数字，与文件名、配置键和回调路径一致。
 - 新版后台会自动枚举支付扩充类及设置表单。前台模板使用 `Payment::payMethodsForConfig()` 枚举可用支付通道。
@@ -36,9 +37,33 @@ return $t($cfg['appid'] ?? '') !== '';
 
 `application/index/controller/Payment.php` 与 `application/api/controller/Payment.php` 的通知入口调用 `isPayChannelReady($pay_type, $cfg, true)`。这使关闭新订单后仍可接收未完成订单的有效回调。传统及 API 下单入口可继续使用现有 appid 检查，扩充 `submit()` 本身会再次检查完整配置和启用状态。
 
+## 模板动态支付子选项
+
+扩充可以实现 `public static function getPayTypes(array $config): array`，返回 `[['value' => '产品ID', 'label' => '前台名称']]`，仅包含已启用选项。模板沿用核心方法 `Payment::payMethodsForConfig()`，再按通道类是否实现 `getPayTypes` 补充 `paytypes`。现有没有此方法的支付扩充继续使用核心提供的子选项。
+
+```php
+$methods = \app\api\controller\Payment::payMethodsForConfig($payConfig);
+foreach ($methods as &$method) {
+    $key = (string) $method['key'];
+    if (!preg_match('/^[a-z][a-z0-9]{1,9}$/D', $key)) continue;
+    $class = 'app\\common\\extend\\pay\\' . ucfirst($key);
+    if (is_callable([$class, 'getPayTypes'])) {
+        $cfg = $payConfig[$key] ?? [];
+        $method['paytypes'] = $class::getPayTypes($cfg);
+        $method['enabled'] = !empty($method['paytypes']) &&
+            (!is_callable([$class, 'isConfigured']) || $class::isConfigured($cfg)) ? 1 : 0;
+    }
+}
+unset($method);
+```
+
+支付页面提交 `payment`（扩充 ID）与 `paytype`（产品 ID）。扩充以内建白名单重新校验 `paytype`，不会信任浏览器显示名称。无需为每一家供应商修改模板。
+
 ## 后台设置
 
-系统 → 对接设置 → 在线支付。填入 HTTPS 下单和查单完整接口、商户号、商户密钥、支付产品 ID（供应商提供），应用 ID 按需填写。确认资料后开启通道。
+系统 → 对接设置 → 在线支付。填入 HTTPS 下单和查单完整接口、商户号、商户密钥、支付产品列表（供应商提供的 ID、前台显示名称、启用状态），应用 ID 按需填写。可以在后台添加、删除、调整顺序和启停通道；第一项为前台默认值。确认资料后开启通道。
+
+从单一产品升级时保留原 `product_id` 值供历史订单回调使用，并在升级部署时将 `legacy_cutoff` 设为当时的 Unix 时间戳。后台首次保存亦会补入缺失的旧通道切换时间。新订单的产品 ID 在下单前存入扩充专用表，后续回调和查单读取该快照，因此即使停用或删除通道，历史付款仍可确认。已有支付平台订单不能切换产品，重新选择时需要新订单。
 
 - 金额使用数据库订单价格，精确转换为人民币分。
 - 签名按供应商规格，以原始字段 ASCII 排序、保留零值、MD5 大写。查询和回调必须验签，允许扩展字段参与签名。下单返回如供应商明确采用无签名格式，只接受 HTTPS；若有签名必须验证。
@@ -58,5 +83,6 @@ php tests/mock.php
 
 ## 更新记录
 
+- v4.1.0：可维护多产品、模板动态选项接口、独立订单产品表及历史回调相容。
 - v4.0.0：新版目录、动态扩充自检契约、API 提交模式、签名及查单、回调安全校验、独立生成器、模拟测试。
 - v3.0.0：旧版通用支付模板（历史提交）。

@@ -9,6 +9,19 @@ class MockPay extends Wnpay
     public $credits = 0;
     public $queryResult = [];
     public $createResult = [];
+    private $products = [];
+    protected function reserveProduct(string $orderCode, string $productId, int $orderTime = 0): void
+    {
+        if (isset($this->products[$orderCode]) && $this->products[$orderCode] !== $productId) {
+            throw new RuntimeException('order product already selected');
+        }
+        $this->products[$orderCode] = $productId;
+    }
+    protected function orderProduct(string $orderCode, int $orderTime = 0): string
+    {
+        return $this->products[$orderCode] ?? (string) ($this->config['product_id'] ?? '');
+    }
+    public function useConfig(array $config): void { $this->config = $config; }
     protected function request(string $endpoint, array $data): array
     {
         $this->requests[] = [$endpoint, $data];
@@ -16,7 +29,7 @@ class MockPay extends Wnpay
     }
     protected function findOrder(string $orderCode): ?array
     {
-        return $orderCode === 'MOCK-1' ? ['order_code' => $orderCode, 'order_price' => '12.34'] : null;
+        return in_array($orderCode, ['MOCK-1', 'MOCK-2'], true) ? ['order_code' => $orderCode, 'order_price' => '12.34'] : null;
     }
     protected function creditOrder(string $orderCode): bool
     {
@@ -66,3 +79,23 @@ $pay->queryResult = signed(array_merge($base, ['currency' => 'cny', 'retCode' =>
 check(!$pay->processNotification($callback), 'reject mismatched gateway order');
 $pay->queryResult = signed(array_merge($base, ['currency' => 'cny', 'retCode' => '0', 'status' => '3']), $pay);
 check($pay->reconcileOrder('MOCK-1') && $pay->credits === 2, 'status 3 reconciliation');
+
+$cfg['enabled'] = '1';
+$cfg['products'] = "8122|WeChat|1\n8117|Alipay|1\n8999|Other|0";
+$pay->useConfig($cfg);
+check(array_column(Wnpay::getPayTypes($cfg), 'value') === ['8122', '8117'], 'dynamic enabled product list');
+$pay->createResult = ['retCode'=>'0','payUrl'=>'https://checkout.invalid/'];
+$before = count($pay->requests);
+check(strpos($pay->submit([], ['order_code'=>'MOCK-2','order_price'=>'12.34'], ['paytype'=>'8117'], true), 'location.href') !== false && $pay->requests[$before][1]['productId'] === '8117', 'selected Alipay product is submitted');
+$before = count($pay->requests);
+check(strpos($pay->submit([], ['order_code'=>'MOCK-3','order_price'=>'12.34'], ['paytype'=>'8999'], true), 'location.href') === false && count($pay->requests) === $before, 'disabled product rejected');
+check(strpos($pay->submit([], ['order_code'=>'MOCK-3','order_price'=>'12.34'], ['paytype'=>'9999'], true), 'location.href') === false, 'unknown product rejected');
+check(strpos($pay->submit([], ['order_code'=>'MOCK-2','order_price'=>'12.34'], ['paytype'=>'8122'], true), 'location.href') === false, 'cannot switch reserved order product');
+$cfg['products'] = '8122|WeChat|1'; $pay->useConfig($cfg);
+check(Wnpay::isCallbackConfigured($cfg), 'historical callback remains available after product removal');
+
+$alipay = array_merge($base, ['mchOrderNo'=>'MOCK-2','productId'=>'8117','payOrderId'=>'GATEWAY-2']);
+$pay->queryResult = signed($alipay + ['currency'=>'cny','retCode'=>'0'], $pay);
+check($pay->processNotification(signed($alipay + ['backType'=>'2'], $pay)), 'removed product callback uses stored order selection');
+$wrongProduct = array_merge($alipay, ['productId'=>'8122']);
+check(!$pay->processNotification(signed($wrongProduct + ['backType'=>'2'], $pay)), 'callback cannot change the reserved product');

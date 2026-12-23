@@ -45,12 +45,69 @@
             <input type="password" name="pay[wnpay][appkey]" value="{$config['pay']['wnpay']['appkey']|default=''|htmlspecialchars}" class="layui-input" autocomplete="new-password">
         </div>
     </div>
+    <input type="hidden" name="pay[wnpay][product_id]" value="{$config['pay']['wnpay']['product_id']|default=''|htmlspecialchars}">
+    <input type="hidden" name="pay[wnpay][legacy_cutoff]" value="{:intval($config['pay']['wnpay']['legacy_cutoff'] ?? 0) ?: (!empty($config['pay']['wnpay']['product_id']) ? time() : 0)}">
     <div class="layui-form-item">
-        <label class="layui-form-label">支付产品 ID</label>
-        <div class="layui-input-inline w400">
-            <input type="text" name="pay[wnpay][product_id]" value="{$config['pay']['wnpay']['product_id']|default=''|htmlspecialchars}" class="layui-input">
+        <label class="layui-form-label">支付通道</label>
+        <div class="layui-input-block">
+            <textarea class="layui-textarea" id="wnpay-products" name="pay[wnpay][products]" data-legacy="{$config['pay']['wnpay']['product_id']|default=''|htmlspecialchars}" data-present="{:isset($config['pay']['wnpay']['products']) ? '1' : '0'}">{$config['pay']['wnpay']['products']|default=''|htmlspecialchars}</textarea>
+            <div id="wnpay-product-editor" hidden>
+                <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
+                    <span style="width:110px">产品 ID</span><span style="width:200px">显示名称</span><span style="width:66px">启用</span><span>操作</span>
+                </div>
+                <div id="wnpay-product-rows"></div>
+                <button type="button" id="wnpay-add-product" class="layui-btn layui-btn-sm layui-btn-primary">+ 添加通道</button>
+            </div>
+            <div class="layui-form-mid layui-word-aux">按列表顺序显示，第一项为前台默认选项。产品 ID 由支付平台提供。</div>
         </div>
     </div>
+    <script>
+    (function () {
+        var field = document.getElementById('wnpay-products');
+        var editor = document.getElementById('wnpay-product-editor');
+        var rows = document.getElementById('wnpay-product-rows');
+        if (!field || !editor || !rows) return;
+        function sync() {
+            field.value = Array.from(rows.children).map(function (row) {
+                var id = row.querySelector('.wnpay-product-id').value.trim();
+                var label = row.querySelector('.wnpay-product-label').value.trim();
+                return id || label ? [id, label, row.querySelector('.wnpay-product-enabled').checked ? '1' : '0'].join('|') : '';
+            }).filter(Boolean).join('\n');
+        }
+        function add(id, label, enabled) {
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:8px';
+            row.innerHTML = '<input class="layui-input wnpay-product-id" style="width:110px" placeholder="产品 ID" maxlength="24" pattern="[A-Za-z0-9_-]+" required>' +
+                '<input class="layui-input wnpay-product-label" style="width:200px" placeholder="例如：微信支付" maxlength="80" pattern="[^|]+" required>' +
+                '<span style="width:66px"><input type="checkbox" class="wnpay-product-enabled" lay-ignore aria-label="启用" style="display:inline-block"></span>' +
+                '<button type="button" class="layui-btn layui-btn-sm layui-btn-primary wnpay-up" title="上移">↑</button>' +
+                '<button type="button" class="layui-btn layui-btn-sm layui-btn-primary wnpay-down" title="下移">↓</button>' +
+                '<button type="button" class="layui-btn layui-btn-sm layui-btn-primary wnpay-remove">删除</button>';
+            row.querySelector('.wnpay-product-id').value = id || '';
+            row.querySelector('.wnpay-product-label').value = label || '';
+            row.querySelector('.wnpay-product-enabled').checked = enabled !== '0';
+            row.addEventListener('input', sync);
+            row.addEventListener('change', sync);
+            row.querySelector('.wnpay-remove').addEventListener('click', function () { row.remove(); sync(); });
+            row.querySelector('.wnpay-up').addEventListener('click', function () { if (row.previousElementSibling) rows.insertBefore(row, row.previousElementSibling); sync(); });
+            row.querySelector('.wnpay-down').addEventListener('click', function () { if (row.nextElementSibling) rows.insertBefore(row.nextElementSibling, row); sync(); });
+            rows.appendChild(row);
+        }
+        var configured = field.value.trim();
+        if (configured) {
+            configured.split(/\r?\n/).forEach(function (line) {
+                var parts = line.split('|');
+                if (parts.length === 3) add(parts[0], parts[1], parts[2]);
+            });
+        } else if (field.dataset.present === '0' && field.dataset.legacy) {
+            add(field.dataset.legacy, '默认通道', '1');
+        }
+        document.getElementById('wnpay-add-product').addEventListener('click', function () { add('', '', '1'); });
+        field.style.display = 'none';
+        editor.hidden = false;
+        sync();
+    })();
+    </script>
     <div class="layui-form-item">
         <label class="layui-form-label">回调地址</label>
         <div class="layui-input-block layui-form-mid layui-word-aux">https://{$config['site']['site_url']}/index.php/payment/notify/pay_type/wnpay</div>

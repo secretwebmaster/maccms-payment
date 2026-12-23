@@ -6,7 +6,7 @@ namespace app\common\extend\pay;
 class Wnpay
 {
     public $name = '文尼支付';
-    public $ver = '4.0.0';
+    public $ver = '4.1.0';
     public $gateway = 'wnpay';
     protected $config;
 
@@ -22,11 +22,37 @@ class Wnpay
     public static function isConfigured(array $config): bool
     {
         return (string) ($config['enabled'] ?? '') === '1'
-            && trim((string) ($config['appid'] ?? '')) !== ''
-            && trim((string) ($config['appkey'] ?? '')) !== ''
-            && trim((string) ($config['product_id'] ?? '')) !== ''
-            && self::isHttpsUrl(trim((string) ($config['endpoint'] ?? '')))
-            && self::isHttpsUrl(trim((string) ($config['query_endpoint'] ?? '')));
+            && self::isCallbackConfigured($config) && self::getPayTypes($config) !== [];
+    }
+
+    /** Public frontend options: only configured, enabled product IDs and display labels. */
+    public static function getPayTypes(array $config): array
+    {
+        if (!array_key_exists('products', $config)) {
+            $legacy = trim((string) ($config['product_id'] ?? ''));
+            return preg_match('/^[A-Za-z0-9_-]{1,24}$/D', $legacy)
+                ? [['value' => $legacy, 'label' => '默认通道']] : [];
+        }
+        if (!is_string($config['products'])) {
+            return [];
+        }
+        $types = [];
+        $seen = [];
+        foreach (preg_split('/\r\n|\r|\n/', $config['products']) as $line) {
+            $parts = array_map('trim', explode('|', $line, 3));
+            if (count($parts) !== 3) {
+                continue;
+            }
+            [$id, $label, $enabled] = $parts;
+            if (!preg_match('/^[A-Za-z0-9_-]{1,24}$/D', $id) || $label === '' || strlen($label) > 240 || isset($seen[$id])) {
+                continue;
+            }
+            $seen[$id] = true;
+            if ($enabled === '1') {
+                $types[] = ['value' => $id, 'label' => $label];
+            }
+        }
+        return $types;
     }
 
     private static function isHttpsUrl(string $url): bool
@@ -53,9 +79,11 @@ class Wnpay
             if (!self::isHttpsUrl($base)) {
                 throw new \RuntimeException('invalid site URL');
             }
+            $productId = $this->selectProduct($param);
+            $this->reserveProduct($orderCode, $productId, (int) ($order['order_time'] ?? 0));
             $data = [
                 'mchId' => $this->merchantId(),
-                'productId' => $this->productId(),
+                'productId' => $productId,
                 'mchOrderNo' => $orderCode,
                 'amount' => $this->amountInCents($order['order_price']),
                 'currency' => 'cny',
@@ -86,10 +114,13 @@ class Wnpay
             mac_redirect($url);
         } catch (\Throwable $e) {
             $this->audit('create failed');
+            $message = $e->getMessage() === 'order product already selected'
+                ? '该订单已有指定支付通道。如需更换，请重新建立充值订单。'
+                : '支付暫時無法開始，請返回訂單頁重試。';
             if ($return_only) {
-                return '<p>支付暫時無法開始，請返回訂單頁重試。</p>';
+                return '<p>' . $message . '</p>';
             }
-            echo '支付暫時無法開始，請返回訂單頁重試。';
+            echo $message;
         }
     }
 
@@ -166,7 +197,8 @@ class Wnpay
         $appId = trim((string) ($this->config['application_id'] ?? ''));
         return in_array((string) ($data['status'] ?? ''), ['2', '3'], true)
             && (string) ($data['mchId'] ?? '') === $this->merchantId()
-            && (string) ($data['productId'] ?? '') === $this->productId()
+            && (string) ($data['productId'] ?? '') !== ''
+            && (string) ($data['productId'] ?? '') === $this->orderProduct((string) $order['order_code'], (int) ($order['order_time'] ?? 0))
             && ($appId === '' || (string) ($data['appId'] ?? '') === $appId)
             && (string) ($data['mchOrderNo'] ?? '') === (string) $order['order_code']
             && trim((string) ($data['payOrderId'] ?? '')) !== ''
@@ -271,8 +303,61 @@ class Wnpay
         return trim((string) ($this->config['appid'] ?? ''));
     }
 
-    private function productId(): string
+    private function selectProduct(array $param): string
     {
+        $products = array_column(self::getPayTypes($this->config), 'value');
+        $selected = $param['paytype'] ?? '';
+        if ($selected === '' && count($products) === 1) {
+            return $products[0];
+        }
+        if (!is_scalar($selected) || !in_array((string) $selected, $products, true)) {
+            throw new \RuntimeException('invalid payment product');
+        }
+        return (string) $selected;
+    }
+
+    /** Persist the selection before contacting the provider. The unique order key resolves concurrent submits. */
+    protected function reserveProduct(string $orderCode, string $productId, int $orderTime = 0): void
+    {
+        $table = $this->gateway . '_order_product';
+        $existing = \think\Db::name($table)->where('order_code', $orderCode)->value('product_id');
+        if ($existing === null || $existing === false) {
+            $legacy = $this->legacyProduct($orderTime);
+            if ((int) ($this->config['legacy_cutoff'] ?? 0) > 0 && $legacy !== '' && $legacy !== $productId) {
+                throw new \RuntimeException('order product already selected');
+            }
+            try {
+                $inserted = \think\Db::name($table)->insert(['order_code' => $orderCode, 'product_id' => $productId]);
+                if ((int) $inserted !== 1) {
+                    throw new \RuntimeException('order product storage failed');
+                }
+                return;
+            } catch (\Throwable $error) {
+                $existing = \think\Db::name($table)->where('order_code', $orderCode)->value('product_id');
+                if ($existing === null || $existing === false) {
+                    throw $error;
+                }
+            }
+        }
+        if ((string) $existing !== $productId) {
+            throw new \RuntimeException('order product already selected');
+        }
+    }
+
+    protected function orderProduct(string $orderCode, int $orderTime = 0): string
+    {
+        $stored = \think\Db::name($this->gateway . '_order_product')->where('order_code', $orderCode)->value('product_id');
+        // Existing orders created before the multi-product upgrade used the legacy product ID.
+        return $stored === null || $stored === false
+            ? $this->legacyProduct($orderTime) : (string) $stored;
+    }
+
+    private function legacyProduct(int $orderTime): string
+    {
+        $cutoff = (int) ($this->config['legacy_cutoff'] ?? 0);
+        if ($cutoff > 0 && $orderTime > $cutoff) {
+            return '';
+        }
         return trim((string) ($this->config['product_id'] ?? ''));
     }
 
@@ -287,8 +372,10 @@ class Wnpay
 
     public static function isCallbackConfigured(array $config): bool
     {
-        // Disabled checkout still accepts valid callbacks for already-created orders.
-        $config['enabled'] = '1';
-        return self::isConfigured($config);
+        // Disabled or removed products still accept valid callbacks for existing orders.
+        return trim((string) ($config['appid'] ?? '')) !== ''
+            && trim((string) ($config['appkey'] ?? '')) !== ''
+            && self::isHttpsUrl(trim((string) ($config['endpoint'] ?? '')))
+            && self::isHttpsUrl(trim((string) ($config['query_endpoint'] ?? '')));
     }
 }

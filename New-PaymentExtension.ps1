@@ -11,3 +11,6 @@ $Php = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Wnpay.php') -Raw).Rep
 $Html = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'wnpay.html') -Raw).Replace('wnpay', $Gateway).Replace('文尼支付', $DisplayName)
 $Php | Set-Content -LiteralPath (Join-Path $Target.FullName "$Class.php") -Encoding utf8NoBOM
 $Html | Set-Content -LiteralPath (Join-Path $Target.FullName "$Gateway.html") -Encoding utf8NoBOM
+
+$Sql = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'install.sql') -Raw).Replace('wnpay', $Gateway)
+$Sql | Set-Content -LiteralPath (Join-Path $Target.FullName 'install.sql') -Encoding utf8NoBOM
