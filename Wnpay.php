@@ -97,6 +97,10 @@ class Wnpay
             $data = $this->addApplicationId($data);
             $response = $this->request($this->config['endpoint'], $data);
             if ((string) ($response['retCode'] ?? '') !== '0') {
+                $providerMessage = $response['retMsg'] ?? '';
+                if (is_string($providerMessage) && strpos($providerMessage, '商户没有该产品的支付通道') !== false) {
+                    throw new \RuntimeException('provider product unavailable');
+                }
                 throw new \RuntimeException('create rejected');
             }
             // Some classic gateways document an unsigned create response; transport is HTTPS.
@@ -114,9 +118,12 @@ class Wnpay
             mac_redirect($url);
         } catch (\Throwable $e) {
             $this->audit('create failed');
-            $message = $e->getMessage() === 'order product already selected'
-                ? '该订单已有指定支付通道。如需更换，请重新建立充值订单。'
-                : '支付暫時無法開始，請返回訂單頁重試。';
+            $message = '支付暂时无法开始，请返回订单页重试。';
+            if ($e->getMessage() === 'order product already selected') {
+                $message = '该订单已有指定支付通道。如需更换，请重新建立充值订单。';
+            } elseif ($e->getMessage() === 'provider product unavailable') {
+                $message = '该支付通道暂未开通，请使用其他支付方式重新充值。';
+            }
             if ($return_only) {
                 return '<p>' . $message . '</p>';
             }
